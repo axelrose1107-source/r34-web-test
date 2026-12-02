@@ -2,6 +2,230 @@
 <!DOCTYPE html>
 <html lang="ja">
 <head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>R3.4 共通設定・安全検証</title>
+<style>
+body{font-family:sans-serif;max-width:720px;margin:24px auto;padding:16px;line-height:1.6}
+input{width:100%;padding:10px;box-sizing:border-box}
+button{padding:12px;margin:8px 4px 8px 0}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f3f5;padding:16px;border-radius:8px}
+.ok{color:#087b40}.ng{color:#b42318}
+</style>
+</head>
+<body>
+<h1>R3.4 共通設定・安全検証</h1>
+<p>Google Sheets接続・カスタム判定の実行可否確認</p>
+
+<label for="clientId">OAuthクライアントID</label>
+<input id="clientId" placeholder="xxxxx.apps.googleusercontent.com">
+
+<p>
+<button id="login" disabled>Googleにログイン</button>
+<button id="read" disabled>設定を取得・検証</button>
+</p>
+
+<h2 id="status">判定状態：未検証</h2>
+<pre id="result">Google認証の準備中...</pre>
+
+<script src="https://accounts.google.com/gsi/client" async defer></script>
+<script>
+"use strict";
+
+const SHEET_ID =
+ "1afDfPEq_N-sNOUKCuGSL2W9GWvJPs3unB_YLS8QsjDE";
+const RANGE = "共通設定_試作!A1:E18";
+const SCOPE =
+ "https://www.googleapis.com/auth/spreadsheets.readonly";
+
+const $ = id => document.getElementById(id);
+let tokenClient = null;
+let accessToken = null;
+let customAllowed = false;
+
+function show(message) {
+ $("result").textContent = message;
+}
+
+function setStatus(allowed, message) {
+ customAllowed = allowed;
+ $("status").textContent = message;
+ $("status").className = allowed ? "ok" : "ng";
+}
+
+function numberInRange(value) {
+ if (typeof value !== "number" ||
+     !Number.isFinite(value) ||
+     value < 0 || value > 100) {
+   return false;
+ }
+ return true;
+}
+
+function validateSettings(rows) {
+ const errors = [];
+
+ function cell(row, col) {
+   return rows[row - 1]?.[col - 1];
+ }
+
+ function numeric(row) {
+   const raw = cell(row, 3);
+   if (typeof raw !== "number" || !numberInRange(raw)) {
+     errors.push("C" + row + ": 0～100の数値ではありません");
+     return null;
+   }
+   return raw;
+ }
+
+ const weights = [];
+ for (let row = 2; row <= 11; row++) {
+   weights.push(numeric(row));
+ }
+
+ if (weights.slice(0, 3).every(v => v !== null)) {
+   const total = weights[0] + weights[1] + weights[2];
+   if (Math.abs(total - 100) > 0.000001) {
+     errors.push("評価配分の合計が100ではありません: " + total);
+   }
+ }
+
+ const factors = [];
+ for (let row = 5; row <= 11; row++) {
+   const enabled = cell(row, 2);
+   if (typeof enabled !== "boolean") {
+     errors.push("B" + row + ": TRUE/FALSEではありません");
+   }
+   factors.push({
+     name: cell(row, 1),
+     enabled,
+     weight: weights[row - 2]
+   });
+ }
+
+ if (cell(17, 3) !== "実行許可") {
+   errors.push("シート側の実行許可がありません");
+ }
+
+ if (cell(13, 3) !== "OK") {
+   errors.push("シート側の設定検証がOKではありません");
+ }
+
+ return {
+   allowed: errors.length === 0,
+   errors,
+   weights: weights.slice(0, 3),
+   factors
+ };
+}
+
+function waitForGoogle() {
+ if (window.google?.accounts?.oauth2) {
+   $("login").disabled = false;
+   show("準備完了。OAuthクライアントIDを入力してください。");
+ } else {
+   setTimeout(waitForGoogle, 200);
+ }
+}
+
+$("login").onclick = () => {
+ const clientId = $("clientId").value.trim();
+
+ if (!clientId.endsWith(".apps.googleusercontent.com")) {
+   show("正しいOAuthクライアントIDを入力してください。");
+   return;
+ }
+
+ accessToken = null;
+ $("read").disabled = true;
+ setStatus(false, "判定状態：未検証");
+
+ tokenClient = google.accounts.oauth2.initTokenClient({
+   client_id: clientId,
+   scope: SCOPE,
+   callback: response => {
+     if (response.error || !response.access_token) {
+       show("認証失敗: " + (response.error || "トークン未取得"));
+       return;
+     }
+     accessToken = response.access_token;
+     $("read").disabled = false;
+     show("Google認証成功。設定の検証ができます。");
+   },
+   error_callback: error => {
+     show("認証エラー: " + (error.type || "不明"));
+   }
+ });
+
+ tokenClient.requestAccessToken({prompt:"consent"});
+};
+
+$("read").onclick = async () => {
+ customAllowed = false;
+ setStatus(false, "判定状態：検証中（実行不可）");
+ $("read").disabled = true;
+
+ try {
+   if (!accessToken) {
+     throw new Error("Google認証がありません");
+   }
+
+   const url =
+     "https://sheets.googleapis.com/v4/spreadsheets/" +
+     encodeURIComponent(SHEET_ID) +
+     "/values/" + encodeURIComponent(RANGE) +
+     "?valueRenderOption=UNFORMATTED_VALUE";
+
+   const response = await fetch(url, {
+     headers: {Authorization:"Bearer " + accessToken},
+     cache:"no-store"
+   });
+
+   if (!response.ok) {
+     throw new Error("Google Sheets HTTP " + response.status);
+   }
+
+   const data = await response.json();
+   const result = validateSettings(data.values || []);
+
+   if (!result.allowed) {
+     setStatus(false, "判定状態：停止");
+     show("設定異常：カスタム判定停止\n\n" +
+          result.errors.join("\n"));
+     return;
+   }
+
+   setStatus(true, "判定状態：設定検証OK");
+   show(
+     "設定検証成功\n" +
+     "勝率：" + result.weights[0] + "\n" +
+     "連対率：" + result.weights[1] + "\n" +
+     "複勝率：" + result.weights[2] + "\n\n" +
+     "ファクター設定：\n" +
+     result.factors.map(f =>
+       f.name + " / " +
+       (f.enabled ? "有効" : "無効") +
+       " / 重み " + f.weight
+     ).join("\n") +
+     "\n\n※実際のレース判定は未接続"
+   );
+
+ } catch (error) {
+   setStatus(false, "判定状態：停止");
+   show("設定取得・検証失敗\n" + error.message);
+ } finally {
+   $("read").disabled = false;
+ }
+};
+
+waitForGoogle();
+</script>
+</body>
+</html>
+
+<!DOCTYPE html>
+<html lang="ja">
+<head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>R3.4 共通設定テスト</title>
